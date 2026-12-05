@@ -1,0 +1,29 @@
+# Part 2 services - merge into the team's docker-compose.yml (network/IPs must match zones.txt).
+services:
+  nameserver:
+    build: { context: ., dockerfile: nameserver/Dockerfile }
+    networks: { mail: { ipv4_address: 10.0.0.10 } }
+
+  mail-a:                      # image/build comes from part 1
+    environment:
+      DOMAIN: a.test
+      NAME_SERVER: 10.0.0.10   # read these in code, don't hardcode
+    networks: { mail: { ipv4_address: 10.0.0.2 } }
+
+  mail-b:
+    environment:
+      DOMAIN: b.test
+      NAME_SERVER: 10.0.0.10
+    networks: { mail: { ipv4_address: 10.0.0.3 } }
+
+  reference:
+    image: minimail-reference:1.0
+    environment:
+      DOMAIN: c.test
+      NAME_SERVER: 10.0.0.10
+      ACCOUNTS: "carol:carol-pass,dave:dave-pass"
+    networks: { mail: { ipv4_address: 10.0.0.4 } }
+
+networks:
+  mail:
+    ipam: { config: [{ subnet: 10.0.0.0/24 }] }

@@ -1,63 +1,92 @@
-# MiniMail - Part 1
+# MiniMail
 
-This implementation covers the first project section only:
-- TCP server on port 2525
-- 4-byte big-endian length-prefixed UTF-8 JSON messages
-- REGISTER, LOGIN, QUIT
-- SEND, LIST, FETCH, DELETE
-- SQLite persistence
-- PBKDF2 password hashing with a per-user random salt
-- Concurrent clients using one thread per connection
-- Basic logging and tests
+MiniMail is the course project implementation of a small TCP email system. It includes a command-line client, two persistent mail servers, a UDP name server, cross-domain delivery, attachments, Docker deployment, and automated tests.
 
-It intentionally does not implement DNS, HELLO/RELAY between domains, or attachments.
+## Features
 
-## Requirements
+- 4-byte big-endian length-prefixed UTF-8 JSON protocol
+- `REGISTER`, `LOGIN`, `QUIT`, `SEND`, `LIST`, `FETCH`, and `DELETE`
+- PBKDF2 password hashing and SQLite persistence
+- Concurrent client connections
+- UDP A/MX name server, TTL cache, timeout, and retry handling
+- `HELLO`/`RELAY` delivery between domains with duplicate protection
+- Raw TCP attachment upload, relay, download, SHA-256 verification, and cleanup
+- Docker Compose topology for `a.test`, `b.test`, `c.test`, and the name server
 
-Python 3.10+; no third-party packages are required.
+No third-party Python packages are required. Python 3.10+ and Docker Compose are recommended.
 
-Run commands from the project root.
+## Run the automated tests
 
-## Start the server
-
-Windows PowerShell:
-
-```powershell
-$env:MAIL_HOST="127.0.0.1"
-$env:MAIL_PORT="2525"
-$env:MAIL_DOMAIN="a.test"
-python -m mailserver.main
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
-## Start a client
+## Start the complete system
 
-Open another terminal in the project root:
+Load the reference image supplied with the assignment once:
 
-```powershell
-$env:MAIL_HOST="127.0.0.1"
-$env:MAIL_PORT="2525"
-$env:MAIL_DOMAIN="a.test"
-python -m client.commands
+```bash
+docker load -i minimail-reference-1.0.tar.gz
 ```
 
-## Run tests
+Then start all services:
 
-```powershell
-python -m unittest discover -s tests -v
+```bash
+docker compose up --build
 ```
+
+Host ports are:
+
+- `a.test`: `127.0.0.1:12525` (`alice` / `alice-pass`)
+- `b.test`: `127.0.0.1:12526` (`bob` / `bob-pass`)
+- `c.test` reference server: `127.0.0.1:12527` (`carol` / `carol-pass`)
+
+## Use the client
+
+For `a.test`:
+
+```bash
+MAIL_HOST=127.0.0.1 MAIL_PORT=12525 MAIL_DOMAIN=a.test python3 -m client.main
+```
+
+For `b.test`:
+
+```bash
+MAIL_HOST=127.0.0.1 MAIL_PORT=12526 MAIL_DOMAIN=b.test python3 -m client.main
+```
+
+The client accepts comma-separated attachment paths while sending. Received files are written to `downloads/` by default; set `MAIL_DOWNLOAD_DIR` to change it.
+
+## Required 1 MiB test
+
+With the containers running:
+
+```bash
+python3 scripts/run_transfer_test.py --label normal
+sh scripts/run_packet_loss_test.sh
+```
+
+Both runs append measured data to `results/results.csv`. Capture traffic with Wireshark or `tcpdump`, save the `.pcap` under `results/`, and replace the packet-number placeholders in `results/report.md`.
+
+Example capture from the Docker network:
+
+```bash
+docker compose exec -T mail-a tcpdump -i eth0 -w /data/minimail.pcap
+```
+
+## Configuration
+
+The mail server reads these environment variables:
+
+- `DOMAIN` or `MAIL_DOMAIN`
+- `MAIL_HOST`, `MAIL_PORT`
+- `NAME_SERVER`, `DNS_PORT`, `DNS_TIMEOUT`, `DNS_RETRIES`
+- `RELAY_PORT`
+- `MAIL_DATA_DIR`, `MAIL_LOG_DIR`, `MAIL_ATTACHMENT_DIR`, `MAIL_TEMP_DIR`
+- `ACCOUNTS` as comma-separated `user:password` pairs for optional initial accounts
+
+The name server reads `ZONES_FILE`, `BIND_HOST`, and `DNS_PORT`. Domain records are in `zones.txt`.
 
 ## Runtime files
 
-The server creates `data/minimail.sqlite3` and `logs/mailserver.log`.
-These files are runtime data and must not be committed to Git.
-
-## Important protocol behavior
-
-- Every request is followed by exactly one response.
-- A client must wait for the response before sending its next request.
-- Before login, only REGISTER, LOGIN, and QUIT are supported.
-- After login, SEND, LIST, FETCH, DELETE, and QUIT are supported.
-- QUIT responds with code 200 and then closes the connection.
-- This section supports text-only emails within the configured domain.
-- A duplicate `msg_id` with identical content is accepted without creating a second email.
-- A duplicate `msg_id` with different content returns code 409, even if the original email was deleted.
+Databases, logs, temporary uploads, downloaded files, and Docker runtime volumes are ignored by Git. Delivery IDs and content hashes remain in SQLite after a message is deleted so duplicate `msg_id` handling stays correct.

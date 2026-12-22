@@ -1,2 +1,12 @@
 __pycache__/
-*.pyc
+*.py[cod]
+.DS_Store
+.venv/
+data/
+logs/
+runtime/
+downloads/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.part

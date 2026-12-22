@@ -19,16 +19,19 @@ import re
 import socket
 import uuid
 
-from mailserver.framing import recv_message, send_message
+from mailserver.attachments import (
+    mail_content_hash,
+    public_metadata,
+    send_attachments,
+    validate_attachments,
+)
+from mailserver.protocol import recv_message, send_message
 from mailserver.resolver import DNSPermanentError, DNSTemporaryError
+from mailserver.storage import StorageError
 
 log = logging.getLogger("relay")
 RELAY_TIMEOUT = 10.0
 DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")
-
-
-class StorageError(Exception):
-    pass
 
 
 def split_address(addr):
@@ -40,7 +43,7 @@ def split_address(addr):
 
 # ----------------------------------------------------------------- outbound
 def relay_mail(resolver, local_domain, mail, *, port=2525, timeout=RELAY_TIMEOUT,
-               attachment_sender=None):
+               attachment_sender=send_attachments):
     """Deliver one mail to the destination server. Returns (code, message) where code is
     what the SEND reply to our client should carry: 200, 409, 451 or 550. Never retries."""
     msg_id = mail["msg_id"]
@@ -69,9 +72,7 @@ def relay_mail(resolver, local_domain, mail, *, port=2525, timeout=RELAY_TIMEOUT
         })
         resp = recv_message(sock)
         if resp.get("code") == 202 and mail.get("attachments"):
-            if attachment_sender is None:
-                return 451, "Attachments are not supported by this server yet"
-            attachment_sender(sock, mail["attachments"])      # part 3 hook
+            attachment_sender(sock, mail["attachments"])
             resp = recv_message(sock)
     except (socket.timeout, TimeoutError):
         log.error("msg=%s timed out talking to %s:%d", msg_id, ip, port)
@@ -131,32 +132,64 @@ def handle_hello(state, msg):
 
 
 def handle_relay(state, msg, store, local_domain):
+    response, prepared = prepare_relay(state, msg, store, local_domain)
+    if prepared is None or response["code"] == 202:
+        return response
+    return complete_relay(store, prepared, [])
+
+
+def prepare_relay(state, msg, store, local_domain):
     if state.hello_domain is None:
-        return _reply("RELAY", 403, "HELLO required before RELAY")
+        return _reply("RELAY", 403, "HELLO required before RELAY"), None
     msg_id = msg.get("msg_id")
     try:
-        uuid.UUID(msg_id)
+        if str(uuid.UUID(msg_id)) != msg_id.lower():
+            raise ValueError
     except (ValueError, AttributeError, TypeError):
-        return _reply("RELAY", 400, "Invalid msg_id")
+        return _reply("RELAY", 400, "Invalid msg_id"), None
     sender, rcpt = split_address(msg.get("from")), split_address(msg.get("to"))
+    try:
+        attachments = validate_attachments(msg.get("attachments"))
+    except ValueError:
+        attachments = None
     if (not sender or not rcpt or not isinstance(msg.get("subject"), str)
-            or not isinstance(msg.get("body"), str) or not isinstance(msg.get("attachments"), list)):
-        return _reply("RELAY", 400, "Invalid or missing field", msg_id=msg_id)
+            or not isinstance(msg.get("body"), str) or attachments is None):
+        return _reply("RELAY", 400, "Invalid or missing field", msg_id=msg_id), None
     if sender[1] != state.hello_domain:
         log.warning("msg=%s sender domain %s != HELLO domain %s", msg_id, sender[1], state.hello_domain)
-        return _reply("RELAY", 403, "Sender domain does not match HELLO", msg_id=msg_id)
+        return _reply("RELAY", 403, "Sender domain does not match HELLO", msg_id=msg_id), None
     if rcpt[1] != local_domain.lower() or not store.user_exists(rcpt[0]):
-        return _reply("RELAY", 550, "Recipient not found", msg_id=msg_id)
-    if msg["attachments"]:
-        return _reply("RELAY", 451, "Attachments not supported yet", msg_id=msg_id)  # part 3
+        return _reply("RELAY", 550, "Recipient not found", msg_id=msg_id), None
     mail = {"msg_id": msg_id, "from": msg["from"], "to": msg["to"], "subject": msg["subject"],
-            "body": msg["body"], "attachments": []}
+            "body": msg["body"], "attachments": attachments}
+    if attachments:
+        return _reply("RELAY", 202, msg_id=msg_id), mail
+    return _reply("RELAY", 250, msg_id=msg_id), mail
+
+
+def complete_relay(store, mail, received_attachments):
+    msg_id = mail["msg_id"]
     try:
-        outcome = store.deliver(mail)
+        if hasattr(store, "deliver_email"):
+            receiver = split_address(mail["to"])[0].lower()
+            normalized = {
+                "msg_id": msg_id,
+                "sender": mail["from"],
+                "receiver": receiver,
+                "subject": mail["subject"],
+                "body": mail["body"],
+            }
+            outcome = store.deliver_email(
+                normalized, mail_content_hash(mail), received_attachments
+            )
+        else:
+            outcome = store.deliver(
+                {**mail, "attachments": public_metadata(mail.get("attachments", []))}
+            )
     except StorageError as exc:
         log.error("msg=%s storage failure: %s", msg_id, exc)
         return _reply("RELAY", 451, "Temporary storage error", msg_id=msg_id)
-    log.info("msg=%s %s -> %s: %s", msg_id, msg["from"], msg["to"], outcome)
+    log.info("msg=%s %s -> %s: %s", msg_id, mail["from"], mail["to"], outcome)
     if outcome == "conflict":
         return _reply("RELAY", 409, "msg_id already used with different content", msg_id=msg_id)
     return {"type": "RELAY", "code": 250, "msg_id": msg_id}   # "stored" and "duplicate" both ack

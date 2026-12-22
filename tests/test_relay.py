@@ -126,7 +126,7 @@ class RelayTests(unittest.TestCase):
         self.srv.store.fail = True
         self.assertEqual(self.send(mail())[0], 451)
 
-    def test_attachment_without_part3_is_451(self):
+    def test_missing_local_attachment_file_is_451(self):
         att = [{"name": "a.txt", "size": 1, "sha256": "0" * 64}]
         self.assertEqual(self.send(mail(attachments=att))[0], 451)
 
